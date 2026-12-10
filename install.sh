@@ -67,6 +67,10 @@ if curl -fsSL --max-time 120 -o "$TMP/src.tar.gz" "$SRC_URL" 2>/dev/null; then
         cp -f "$SRC_DIR/mr.sh" "$TMP/mr.sh"
         cp -f "$SRC_DIR/mr-api.py" "$TMP/mr-api.py"
         [ -f "$SRC_DIR/version.txt" ] && cp -f "$SRC_DIR/version.txt" "$TMP/version.txt"
+        if [ -f "$SRC_DIR/client/out" ]; then
+            mkdir -p "$TMP/client"
+            cp -f "$SRC_DIR/client/out" "$TMP/client/out"
+        fi
         info "已从 codeload 取得最新源码"
     fi
 fi

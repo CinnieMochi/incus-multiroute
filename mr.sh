@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Incus MultiRoute 宿主机出口管理脚本 v3.4.21
+# Incus MultiRoute 宿主机出口管理脚本 v3.4.22
 # 作用：在 incus 宿主机上管理 LXC 用户的出站出口（ss / ss2022 / wg）
 # 风格：与本机其它运维脚本（lxc.sh 等）保持一致
 #
@@ -50,7 +50,7 @@ UNIT_DIR="/etc/systemd/system"
 API_PY="/usr/local/bin/mr-api.py"
 SELF_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
-SCRIPT_VERSION="3.4.21"
+SCRIPT_VERSION="3.4.22"
 REPO_OWNER="CinnieMochi"
 REPO_NAME="incus-multiroute"
 REPO_BRANCH="main"
@@ -163,7 +163,7 @@ load_conf() {
     SINGBOX_BIN="/usr/local/bin/sing-box"
     # 清掉旧版本引入的 SINGBOX_BIN 配置项（复用其它二进制已被移除）
     if grep -q '^SINGBOX_BIN=' "$MAIN_CONF" 2>/dev/null; then
-        grep -v '^SINGBOX_BIN=' "$MAIN_CONF" > "$MAIN_CONF.tmp" && mv -f "$MAIN_CONF.tmp" "$MAIN_CONF"
+        grep -v '^SINGBOX_BIN=' "$MAIN_CONF" > "$MAIN_CONF.tmp.$$" && mv -f "$MAIN_CONF.tmp.$$" "$MAIN_CONF"
         info "已移除 mr.conf 里的 SINGBOX_BIN（本项目固定使用 /usr/local/bin/sing-box）"
     fi
     # 端口段从 41000 迁到 27000：避开常见业务号段，且用户端口映射撞号时能明确报占用
@@ -178,9 +178,9 @@ load_conf() {
 
 save_main_var() {
     local k="$1" v="$2"
-    grep -v "^$k=" "$MAIN_CONF" > "$MAIN_CONF.tmp" 2>/dev/null || :
-    printf '%s="%s"\n' "$k" "$v" >> "$MAIN_CONF.tmp"
-    mv -f "$MAIN_CONF.tmp" "$MAIN_CONF"
+    grep -v "^$k=" "$MAIN_CONF" > "$MAIN_CONF.tmp.$$" 2>/dev/null || :
+    printf '%s="%s"\n' "$k" "$v" >> "$MAIN_CONF.tmp.$$"
+    mv -f "$MAIN_CONF.tmp.$$" "$MAIN_CONF"
     chmod 600 "$MAIN_CONF"
 }
 
@@ -215,6 +215,28 @@ exit_get() {
 exit_fld() {
     local l="$1" i="$2"
     printf '%s' "$l" | awk -F'|' -v i="$i" '{print $i}'
+}
+
+wg_release() {  # $1=mark(0x1xxx) $2=接口名   删除/停用 wg 出口时回收策略路由、路由表与接口
+    local mark="$1" wgif="$2" t
+    [ -n "$mark" ] || return 0
+    for t in $(ip -4 rule show 2>/dev/null | awk -v m="$mark" '
+        { for (i = 1; i <= NF; i++) if ($i == "fwmark" && $(i+1) == m) { for (j = 1; j <= NF; j++) if ($j == "lookup") print $(j+1) } }' | sort -u); do
+        ip -4 rule del fwmark "$mark" lookup "$t" 2>/dev/null || true
+        ip -4 route flush table "$t" 2>/dev/null || true
+    done
+    [ -n "$wgif" ] && ip link del "$wgif" 2>/dev/null || true
+    return 0
+}
+
+valid_name() {  # $1=名称：禁止分隔符/引号/方括号，避免破坏配置与客户端解析
+    case "$1" in
+        *'|'*|*,*|*']'*|*'"'*|*'\'*|*'['*) return 1 ;;
+    esac
+    case "$1" in
+        " "*|*" ") return 1 ;;
+    esac
+    return 0
 }
 
 exit_exists() { exit_get "$1" >/dev/null 2>&1; }
@@ -379,18 +401,18 @@ bind_set() {
     l="$(exit_get "$exit_name")"
     mark="$(exit_fld "$l" 7)"
     ip="$(container_ip "$name")"
-    : > "$BIND_CONF.tmp"
+    : > "$BIND_CONF.tmp.$$"
     while IFS= read -r l; do
-        case "$l" in ''|'#'*) printf '%s\n' "$l" >> "$BIND_CONF.tmp"; continue ;; esac
+        case "$l" in ''|'#'*) printf '%s\n' "$l" >> "$BIND_CONF.tmp.$$"; continue ;; esac
         if [ "${l%%|*}" = "$name" ]; then
-            printf '%s|%s|%s|%s\n' "$name" "$ip" "$exit_name" "$mark" >> "$BIND_CONF.tmp"
+            printf '%s|%s|%s|%s\n' "$name" "$ip" "$exit_name" "$mark" >> "$BIND_CONF.tmp.$$"
             found=1
         else
-            printf '%s\n' "$l" >> "$BIND_CONF.tmp"
+            printf '%s\n' "$l" >> "$BIND_CONF.tmp.$$"
         fi
     done < "$BIND_CONF"
-    [ "$found" = "1" ] || printf '%s|%s|%s|%s\n' "$name" "$ip" "$exit_name" "$mark" >> "$BIND_CONF.tmp"
-    mv -f "$BIND_CONF.tmp" "$BIND_CONF"
+    [ "$found" = "1" ] || printf '%s|%s|%s|%s\n' "$name" "$ip" "$exit_name" "$mark" >> "$BIND_CONF.tmp.$$"
+    mv -f "$BIND_CONF.tmp.$$" "$BIND_CONF"
     ok "已绑定 $name -> $exit_name"
 }
 
@@ -399,27 +421,27 @@ bind_clear() {
     local name="$1" ip
     ip="$(bind_get "$name" 2>/dev/null | awk -F'|' '{print $2}')"
     [ -n "$ip" ] || ip="$(container_ip "$name")"
-    : > "$BIND_CONF.tmp"
+    : > "$BIND_CONF.tmp.$$"
     while IFS= read -r l; do
-        case "$l" in ''|'#'*) printf '%s\n' "$l" >> "$BIND_CONF.tmp"; continue ;; esac
+        case "$l" in ''|'#'*) printf '%s\n' "$l" >> "$BIND_CONF.tmp.$$"; continue ;; esac
         if [ "${l%%|*}" = "$name" ]; then
-            printf '%s|%s||\n' "$name" "$ip" >> "$BIND_CONF.tmp"
+            printf '%s|%s||\n' "$name" "$ip" >> "$BIND_CONF.tmp.$$"
         else
-            printf '%s\n' "$l" >> "$BIND_CONF.tmp"
+            printf '%s\n' "$l" >> "$BIND_CONF.tmp.$$"
         fi
     done < "$BIND_CONF"
-    mv -f "$BIND_CONF.tmp" "$BIND_CONF"
+    mv -f "$BIND_CONF.tmp.$$" "$BIND_CONF"
     ok "$name 已切回入口机直出"
 }
 
 bind_remove() {
     local name="$1"
-    : > "$BIND_CONF.tmp"
+    : > "$BIND_CONF.tmp.$$"
     while IFS= read -r l; do
-        case "$l" in ''|'#'*) printf '%s\n' "$l" >> "$BIND_CONF.tmp"; continue ;; esac
-        [ "${l%%|*}" = "$name" ] || printf '%s\n' "$l" >> "$BIND_CONF.tmp"
+        case "$l" in ''|'#'*) printf '%s\n' "$l" >> "$BIND_CONF.tmp.$$"; continue ;; esac
+        [ "${l%%|*}" = "$name" ] || printf '%s\n' "$l" >> "$BIND_CONF.tmp.$$"
     done < "$BIND_CONF"
-    mv -f "$BIND_CONF.tmp" "$BIND_CONF"
+    mv -f "$BIND_CONF.tmp.$$" "$BIND_CONF"
     ok "已解除绑定 $name（回入口机直出）"
 }
 
@@ -450,19 +472,19 @@ clients_prune() {  # 删掉"容器已不存在"的授权/令牌/绑定记录
 bindings_refresh() {
     # 用 incus 的真实 IP 校正 bindings，容器内改 IP 也能自愈
     local l name ip changed=0
-    : > "$BIND_CONF.tmp"
+    : > "$BIND_CONF.tmp.$$"
     while IFS= read -r l; do
-        case "$l" in ''|'#'*) printf '%s\n' "$l" >> "$BIND_CONF.tmp"; continue ;; esac
+        case "$l" in ''|'#'*) printf '%s\n' "$l" >> "$BIND_CONF.tmp.$$"; continue ;; esac
         IFS='|' read -r b_name b_ip b_exit b_mark <<< "$l"
         if ! incus info "$b_name" >/dev/null 2>&1 </dev/null; then
             info "已移除失效绑定：$b_name（容器已不存在）"; changed=1; continue
         fi
         ip="$(container_ip "$b_name")"
-        [ -n "$ip" ] || { warn "容器 $b_name 不在线，保留原绑定"; printf '%s\n' "$l" >> "$BIND_CONF.tmp"; continue; }
+        [ -n "$ip" ] || { warn "容器 $b_name 不在线，保留原绑定"; printf '%s\n' "$l" >> "$BIND_CONF.tmp.$$"; continue; }
         [ "$ip" = "$b_ip" ] || { info "校正 $b_name: $b_ip -> $ip"; changed=1; }
-        printf '%s|%s|%s|%s\n' "$b_name" "$ip" "$b_exit" "$b_mark" >> "$BIND_CONF.tmp"
+        printf '%s|%s|%s|%s\n' "$b_name" "$ip" "$b_exit" "$b_mark" >> "$BIND_CONF.tmp.$$"
     done < "$BIND_CONF"
-    mv -f "$BIND_CONF.tmp" "$BIND_CONF"
+    mv -f "$BIND_CONF.tmp.$$" "$BIND_CONF"
     [ "$changed" = "1" ] && return 0
     return 0
 }
@@ -500,6 +522,8 @@ gen_nft() {
             while IFS='|' read -r _bn _bip _bex _bmark; do
                 case "$_bn" in ''|'#'*) continue ;; esac
                 [ -n "$_bmark" ] || continue
+                # 与 c_ip 同口径：只处理"出口启用中"的标记
+                printf '%s\n' "$_enabled_marks" | grep -qxF "$_bmark" || continue
                 _b6="$(container_ip6 "$_bn" 2>/dev/null)"
                 [ -n "$_b6" ] || continue
                 if [ "$_first6" = "1" ]; then
@@ -896,8 +920,8 @@ logic_members() {  # $1=节点名
 
 logic_del_node() {
     [ -f "$LOGIC_CONF" ] || return 0
-    awk -F'|' -v n="$1" '$1!=n' "$LOGIC_CONF" > "$LOGIC_CONF.tmp" 2>/dev/null || :
-    mv -f "$LOGIC_CONF.tmp" "$LOGIC_CONF"
+    awk -F'|' -v n="$1" '$1!=n' "$LOGIC_CONF" > "$LOGIC_CONF.tmp.$$" 2>/dev/null || :
+    mv -f "$LOGIC_CONF.tmp.$$" "$LOGIC_CONF"
 }
 
 logic_cfg_json() {  # $1=节点名 $2=本地端口 → 输出 sing-box 配置
@@ -967,6 +991,8 @@ exit_add_logic() {
     fi
     while :; do
         printf '节点名称（输入 0 返回菜单）: '; read -r name || return 0
+        case "$name" in 0|"") return 0 ;; esac
+        valid_name "$name" || { err "名称不能为空、首尾空格，或包含 | , [ ] \" \\ 等字符"; continue; }
         case "$name" in 0|"") info "已取消"; return 0 ;; esac
         [ -n "$name" ] || { err "名称不能为空"; continue; }
         if exit_exists "$name"; then err "出口已存在: $name"; continue; fi
@@ -1515,12 +1541,25 @@ EOF
     fi
 }
 
+mr_lock() {  # 串行化所有"改配置/下发规则"的动作，避免定时器与菜单/API 并发写坏文件
+    command -v flock >/dev/null 2>&1 || return 0
+    mkdir -p "${DATA_DIR:-/var/lib/incus-multiroute}" 2>/dev/null || true
+    exec 9>"${DATA_DIR:-/var/lib/incus-multiroute}/.mr.lock" 2>/dev/null || return 0
+    flock -w 30 9 2>/dev/null || return 1
+    return 0
+}
+
 apply_nft_only() {
     # 只重建 nft 表：绑定关系变化时用这个，不重启 sing-box，
     # 避免"一个人切换出口，所有人的连接都被打断"
+    mr_lock || { err "另一个进程正在下发规则，请稍后重试"; return 1; }
     load_conf
     require_root
-    gen_nft
+    gen_nft || { err "生成 nft 规则失败（写文件出错？）"; return 1; }
+    if [ ! -s "$NFT_FILE" ] || ! grep -q '^table inet multiroute {' "$NFT_FILE"; then
+        err "生成的 nft 文件为空或不完整，已保留现有规则不动"
+        return 1
+    fi
     # 策略路由与 br_netfilter 开关必须先保证在位：
     # 它们可能被外部清掉，而"规则没变化"的早退不能把修复一起跳过去
     if [ "$(ss_enabled_count)" -gt 0 ]; then
@@ -3188,14 +3227,15 @@ exit_edit() {
             1)
                 printf '新名称（0 返回）: '; read -r val || return 0
                 case "$val" in 0|"") continue ;; esac
+                valid_name "$val" || { err "名称不能为空、首尾空格，或包含 | , [ ] \" \\ 等字符"; continue; }
                 exit_exists "$val" && [ "$val" != "$name" ] && { err "已有同名出口"; continue; }
                 edit_exit_field "$name" 1 "$val" || continue
                 # 绑定表里的出口名一起改
-                [ -f "$BIND_CONF" ] && { awk -F'|' -v OFS='|' -v o="$name" -v n="$val" '$3==o{$3=n} {print}' "$BIND_CONF" > "$BIND_CONF.tmp" && mv -f "$BIND_CONF.tmp" "$BIND_CONF"; }
+                [ -f "$BIND_CONF" ] && { awk -F'|' -v OFS='|' -v o="$name" -v n="$val" '$3==o{$3=n} {print}' "$BIND_CONF" > "$BIND_CONF.tmp.$$" && mv -f "$BIND_CONF.tmp.$$" "$BIND_CONF"; }
                 # 逻辑节点/拓展节点的成员记录也要跟着改名，否则配置会生成不出来
                 if [ -f "$LOGIC_CONF" ] && awk -F'|' -v n="$name" '$1==n{found=1} END{exit !found}' "$LOGIC_CONF" 2>/dev/null; then
-                    awk -F'|' -v OFS='|' -v o="$name" -v n="$val" '$1==o{$1=n} {print}' "$LOGIC_CONF" > "$LOGIC_CONF.tmp" \
-                        && mv -f "$LOGIC_CONF.tmp" "$LOGIC_CONF"
+                    awk -F'|' -v OFS='|' -v o="$name" -v n="$val" '$1==o{$1=n} {print}' "$LOGIC_CONF" > "$LOGIC_CONF.tmp.$$" \
+                        && mv -f "$LOGIC_CONF.tmp.$$" "$LOGIC_CONF"
                 fi
                 info "名称已改为 $val（用户端 out list 会显示新名称）"
                 name="$val"
@@ -3305,9 +3345,9 @@ edit_apply_changes() {
 edit_exit_field() {  # $1=出口名 $2=字段号 $3=新值
     local name="$1" fn="$2" val="$3" line a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
     [ -f "$EXITS_CONF" ] || return 1
-    : > "$EXITS_CONF.tmp"
+    : > "$EXITS_CONF.tmp.$$"
     while IFS= read -r line; do
-        case "$line" in ''|'#'*) printf '%s\n' "$line" >> "$EXITS_CONF.tmp"; continue ;; esac
+        case "$line" in ''|'#'*) printf '%s\n' "$line" >> "$EXITS_CONF.tmp.$$"; continue ;; esac
         IFS='|' read -r a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 <<< "$line"
         if [ "$a1" = "$name" ]; then
             case "$fn" in
@@ -3321,20 +3361,20 @@ edit_exit_field() {  # $1=出口名 $2=字段号 $3=新值
                 13) a13="$val" ;;
                 14) a14="$val" ;;
             esac
-            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" "$a14" >> "$EXITS_CONF.tmp"
+            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" "$a14" >> "$EXITS_CONF.tmp.$$"
         else
-            printf '%s\n' "$line" >> "$EXITS_CONF.tmp"
+            printf '%s\n' "$line" >> "$EXITS_CONF.tmp.$$"
         fi
     done < "$EXITS_CONF"
-    mv -f "$EXITS_CONF.tmp" "$EXITS_CONF"
+    mv -f "$EXITS_CONF.tmp.$$" "$EXITS_CONF"
 }
 
 edit_logic_member_field() {  # $1=节点名 $2=成员序号 $3=字段号(4..8) $4=新值
     local node="$1" midx="$2" fn="$3" val="$4" line a1 a2 a3 a4 a5 a6 a7 a8 a9
     [ -f "$LOGIC_CONF" ] || return 1
-    : > "$LOGIC_CONF.tmp"
+    : > "$LOGIC_CONF.tmp.$$"
     while IFS= read -r line; do
-        case "$line" in ''|'#'*) printf '%s\n' "$line" >> "$LOGIC_CONF.tmp"; continue ;; esac
+        case "$line" in ''|'#'*) printf '%s\n' "$line" >> "$LOGIC_CONF.tmp.$$"; continue ;; esac
         IFS='|' read -r a1 a2 a3 a4 a5 a6 a7 a8 a9 <<< "$line"
         if [ "$a1" = "$node" ] && [ "$a2" = "$midx" ]; then
             case "$fn" in
@@ -3345,12 +3385,12 @@ edit_logic_member_field() {  # $1=节点名 $2=成员序号 $3=字段号(4..8) $
                 8) a8="$val" ;;
                 9) a9="$val" ;;
             esac
-            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" >> "$LOGIC_CONF.tmp"
+            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" >> "$LOGIC_CONF.tmp.$$"
         else
-            printf '%s\n' "$line" >> "$LOGIC_CONF.tmp"
+            printf '%s\n' "$line" >> "$LOGIC_CONF.tmp.$$"
         fi
     done < "$LOGIC_CONF"
-    mv -f "$LOGIC_CONF.tmp" "$LOGIC_CONF"
+    mv -f "$LOGIC_CONF.tmp.$$" "$LOGIC_CONF"
 }
 
 exit_edit_members() {  # $1=节点名
@@ -3481,6 +3521,7 @@ exit_add_extend() {
     subline
     printf '节点名称（如 双栈-拓展，输入 0 取消）: '; read -r name || return 0
     case "$name" in 0|"") info "已取消"; return 0 ;; esac
+    valid_name "$name" || { err "名称不能为空、首尾空格，或包含 | , [ ] \" \\ 等字符"; pause_back; return 1; }
     exit_exists "$name" && { err "出口已存在: $name"; pause_back; return 1; }
     while :; do
         printf '\n远端节点协议：\n'
@@ -3613,6 +3654,7 @@ exit_add() {
         name)
             printf '名称（如 香港-01，输入 0 返回上一步）: '; read -r name || return 0
             case "$name" in 0|"") info "已返回协议选择"; step="proto"; continue ;; esac
+            valid_name "$name" || { err "名称不能为空、首尾空格，或包含 | , [ ] \" \\ 等字符"; continue; }
             exit_exists "$name" && { err "出口已存在: $name"; continue; }
             step="host"
             ;;
@@ -3767,19 +3809,27 @@ exit_add() {
 
 exit_set_enable() {
     # $1=出口名 $2=1/0
+    if [ "$2" = "0" ]; then
+        local _r _rp _rm _rw
+        _r="$(exit_get "$1" 2>/dev/null)"
+        _rp="$(printf '%s' "$_r" | cut -d'|' -f2)"
+        _rm="$(printf '%s' "$_r" | cut -d'|' -f7)"
+        _rw="$(printf '%s' "$_r" | cut -d'|' -f9)"
+        [ "$_rp" = "wg" ] && wg_release "$_rm" "$_rw"
+    fi
     local want="$1" val="$2" l a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
-    : > "$EXITS_CONF.tmp"
+    : > "$EXITS_CONF.tmp.$$"
     while IFS= read -r l; do
-        case "$l" in ''|'#'*) printf '%s\n' "$l" >> "$EXITS_CONF.tmp"; continue ;; esac
+        case "$l" in ''|'#'*) printf '%s\n' "$l" >> "$EXITS_CONF.tmp.$$"; continue ;; esac
         IFS='|' read -r a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 <<< "$l"
         if [ "$a1" = "$want" ]; then
             printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-                "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$val" "$a13" "$a14" >> "$EXITS_CONF.tmp"
+                "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$val" "$a13" "$a14" >> "$EXITS_CONF.tmp.$$"
         else
-            printf '%s\n' "$l" >> "$EXITS_CONF.tmp"
+            printf '%s\n' "$l" >> "$EXITS_CONF.tmp.$$"
         fi
     done < "$EXITS_CONF"
-    mv -f "$EXITS_CONF.tmp" "$EXITS_CONF"
+    mv -f "$EXITS_CONF.tmp.$$" "$EXITS_CONF"
 }
 
 exits_print_numbered() {
@@ -3856,15 +3906,22 @@ exit_del() {
     name="$(sed -n "${n}p" "$f")"
     rm -f "$f"
     [ -n "$name" ] || { err "无效编号"; pause_back; return 1; }
+    # 记下这一行：wg 出口删除后要回收接口/策略路由/路由表
+    local _row _rp _rm _rw
+    _row="$(exit_get "$name" 2>/dev/null)"
+    _rp="$(printf '%s' "$_row" | cut -d'|' -f2)"
+    _rm="$(printf '%s' "$_row" | cut -d'|' -f7)"
+    _rw="$(printf '%s' "$_row" | cut -d'|' -f9)"
     # 二次确认（编号会随列表变化，避免误删别的出口）
     printf ' 确认删除出口「%s%s%s」? [y/N]: ' "$YELLOW" "$name" "$NC"
     read -r a || return 0
     case "$a" in [yY]) ;; *) info "已取消，未做任何改动"; pause_back; return 0 ;; esac
-    awk -F'|' -v n="$name" '$1!=n' "$EXITS_CONF" > "$EXITS_CONF.tmp"
-    mv -f "$EXITS_CONF.tmp" "$EXITS_CONF"
-    awk -F'|' -v n="$name" '$3!=n' "$BIND_CONF" > "$BIND_CONF.tmp" 2>/dev/null || :
-    mv -f "$BIND_CONF.tmp" "$BIND_CONF"
+    awk -F'|' -v n="$name" '$1!=n' "$EXITS_CONF" > "$EXITS_CONF.tmp.$$"
+    mv -f "$EXITS_CONF.tmp.$$" "$EXITS_CONF"
+    awk -F'|' -v n="$name" '$3!=n' "$BIND_CONF" > "$BIND_CONF.tmp.$$" 2>/dev/null || :
+    mv -f "$BIND_CONF.tmp.$$" "$BIND_CONF"
         logic_del_node "$name" 2>/dev/null || true
+    [ "$_rp" = "wg" ] && wg_release "$_rm" "$_rw"
     ok "已删除 $name，相关绑定已解除"
     # 网桥地址族由 菜单 [17] → [1] 管理，这里不再自动关闭
     apply_all >/dev/null 2>&1

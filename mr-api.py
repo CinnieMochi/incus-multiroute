@@ -6,6 +6,7 @@ Incus MultiRoute 用户端 API
 鉴权：请求源 IP 必须对应某个已绑定的容器，且 X-Egress-Token 与该容器的令牌一致。
 """
 
+import fcntl
 import hmac
 import ipaddress
 import json
@@ -28,6 +29,29 @@ EGRESS_BIN = "/usr/local/bin/mr"
 
 LOCK = threading.Lock()
 RATE = {}
+
+# 与 mr.sh 的 flock 共用同一个锁文件：菜单/定时器/API 三方串行化，避免配置被并发写坏
+FILE_LOCK_PATH = "/var/lib/incus-multiroute/.mr.lock"
+
+
+class FileLock:
+    def __enter__(self):
+        try:
+            os.makedirs(os.path.dirname(FILE_LOCK_PATH), exist_ok=True)
+            self._f = open(FILE_LOCK_PATH, "a+")
+            fcntl.flock(self._f, fcntl.LOCK_EX)
+        except OSError:
+            self._f = None
+        return self
+
+    def __exit__(self, *exc):
+        if getattr(self, "_f", None):
+            try:
+                fcntl.flock(self._f, fcntl.LOCK_UN)
+                self._f.close()
+            except OSError:
+                pass
+        return False
 RATE_LOCK = threading.Lock()
 RATE_MIN_INTERVAL = 2.0   # 同一容器两次切换的最小间隔，防止刷接口导致 nft 反复重载
 
@@ -213,7 +237,7 @@ def write_binding(name, ip, exit_name, mark):
     if not replaced:
         lines.append("%s|%s|%s|%s" % (name, ip, exit_name, mark))
     tmp = BIND_CONF + ".api.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with FileLock(), open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     try:
         os.chmod(tmp, 0o600)
@@ -235,6 +259,8 @@ def clear_binding(name, fallback_ip=""):
             parts = line.split("|")
             if parts[0] == name:
                 ip = parts[1] if len(parts) > 1 else ""
+                if not ip:
+                    ip = fallback_ip
                 lines.append("%s|%s||" % (name, ip))
             else:
                 lines.append(line)
@@ -243,7 +269,7 @@ def clear_binding(name, fallback_ip=""):
     if not ip:
         return
     tmp = BIND_CONF + ".api.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with FileLock(), open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     try:
         os.chmod(tmp, 0o600)
@@ -264,7 +290,7 @@ def drop_binding(name):
                 continue
             lines.append(line)
     tmp = BIND_CONF + ".api.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with FileLock(), open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     try:
         os.chmod(tmp, 0o600)

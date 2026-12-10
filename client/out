@@ -77,9 +77,9 @@ sec_to_ms() {
 api_raw() {
     need_http
     if have_curl; then
-        curl -fsS -H "X-Egress-Token: $TOKEN" "$1"
+        curl -fsS --connect-timeout 3 --max-time 10 -H "X-Egress-Token: $TOKEN" "$1"
     else
-        wget -qO- --header="X-Egress-Token: $TOKEN" "$1"
+        wget -qO- -T 10 --header="X-Egress-Token: $TOKEN" "$1"
     fi
 }
 
@@ -281,7 +281,7 @@ choose_split_app() {
     done < "$tmp"
     subline
     printf "请输入序号、应用ID或显示名，0 返回: "
-    read -r pick || exit 0
+    read -r pick || { rm -f "$tmp" 2>/dev/null; return 2; }
     case "$pick" in
         ""|0) rm -f "$tmp"; return 2 ;;
         *[!0-9]*)
@@ -314,7 +314,7 @@ choose_split_target() {
     done < "$tmp"
     subline
     printf "请输入序号或出口名，0 返回: "
-    read -r pick || exit 0
+    read -r pick || { rm -f "$tmp" 2>/dev/null; return 2; }
     case "$pick" in
         ""|0) rm -f "$tmp"; return 2 ;;
         *[!0-9]*)
@@ -358,7 +358,7 @@ split_menu() {
         printf '    %s[0]%s 返回上一层\n' "$C_GREEN" "$C_RESET"
         line
         printf "请输入选项 [0-3]: "
-        read -r choice || exit 0
+        read -r choice || return 0
         case "$choice" in
             1)
                 clear_screen
@@ -616,7 +616,7 @@ choose_exit() {
     done < "$tmp"
     subline
     printf "请输入序号或出口名，0 返回: "
-    read -r pick || exit 0
+    read -r pick || { rm -f "$tmp" 2>/dev/null; return 2; }
     case "$pick" in
         ""|0) rm -f "$tmp"; return 2 ;;
         *[!0-9]*) target="$pick" ;;
@@ -644,7 +644,7 @@ menu() {
         printf '    %s[0]%s 退出\n' "$C_GREEN" "$C_RESET"
         line
         printf "请输入选项 [0-5]: "
-        read -r choice || exit 0
+        read -r choice || return 0
         case "$choice" in
             1)
                 clear_screen
