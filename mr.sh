@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Incus MultiRoute 宿主机出口管理脚本 v3.4.19
+# Incus MultiRoute 宿主机出口管理脚本 v3.4.20
 # 作用：在 incus 宿主机上管理 LXC 用户的出站出口（ss / ss2022 / wg）
 # 风格：与本机其它运维脚本（lxc.sh 等）保持一致
 #
@@ -50,7 +50,7 @@ UNIT_DIR="/etc/systemd/system"
 API_PY="/usr/local/bin/mr-api.py"
 SELF_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
-SCRIPT_VERSION="3.4.19"
+SCRIPT_VERSION="3.4.20"
 REPO_OWNER="CinnieMochi"
 REPO_NAME="incus-multiroute"
 REPO_BRANCH="main"
@@ -1500,8 +1500,15 @@ apply_nft_only() {
         return 1
     fi
     rm -f /tmp/mr.nft.err "$NFT_FILE.chk"
-    nft delete table inet multiroute 2>/dev/null || true
-    nft -f "$NFT_FILE" || return 1
+    # 原子替换：把"删除旧表 + 建新表"放进同一个 nft 事务，
+    # 避免先删后加之间出现"没有任何规则"的空窗（会让在用连接闪断）
+    if nft list table inet multiroute >/dev/null 2>&1; then
+        { echo 'delete table inet multiroute'; cat "$NFT_FILE"; } > "$NFT_FILE.txn"
+    else
+        cp -f "$NFT_FILE" "$NFT_FILE.txn"
+    fi
+    nft -f "$NFT_FILE.txn" || { rm -f "$NFT_FILE.txn"; return 1; }
+    rm -f "$NFT_FILE.txn"
     [ -f "$NFT_FILE.cmp" ] && { cp -f "$NFT_FILE.cmp" "$applied" 2>/dev/null; rm -f "$NFT_FILE.cmp"; }
     if [ "$(ss_enabled_count)" -gt 0 ]; then
         ensure_tproxy_sysctl
