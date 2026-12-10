@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Incus MultiRoute 宿主机出口管理脚本 v3.4.18
+# Incus MultiRoute 宿主机出口管理脚本 v3.4.19
 # 作用：在 incus 宿主机上管理 LXC 用户的出站出口（ss / ss2022 / wg）
 # 风格：与本机其它运维脚本（lxc.sh 等）保持一致
 #
@@ -50,7 +50,7 @@ UNIT_DIR="/etc/systemd/system"
 API_PY="/usr/local/bin/mr-api.py"
 SELF_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
-SCRIPT_VERSION="3.4.18"
+SCRIPT_VERSION="3.4.19"
 REPO_OWNER="CinnieMochi"
 REPO_NAME="incus-multiroute"
 REPO_BRANCH="main"
@@ -1485,6 +1485,13 @@ apply_nft_only() {
     load_conf
     require_root
     gen_nft
+    # 规则没变化就不重载，避免定时器每次删表重建打断连接
+    local applied="${DATA_DIR:-/var/lib/incus-multiroute}/mr.nft.applied"
+    sed '1d' "$NFT_FILE" > "$NFT_FILE.cmp" 2>/dev/null
+    if [ -f "$applied" ] && cmp -s "$applied" "$NFT_FILE.cmp" && nft list table inet multiroute >/dev/null 2>&1; then
+        rm -f "$NFT_FILE.cmp"
+        return 0
+    fi
     sed 's/^table inet multiroute {/table inet multiroute_chk {/' "$NFT_FILE" > "$NFT_FILE.chk" 2>/dev/null
     if ! nft -c -f "$NFT_FILE.chk" 2>/tmp/mr.nft.err; then
         err "生成的 nft 规则不合法，已保留现有规则不动"
@@ -1495,6 +1502,7 @@ apply_nft_only() {
     rm -f /tmp/mr.nft.err "$NFT_FILE.chk"
     nft delete table inet multiroute 2>/dev/null || true
     nft -f "$NFT_FILE" || return 1
+    [ -f "$NFT_FILE.cmp" ] && { cp -f "$NFT_FILE.cmp" "$applied" 2>/dev/null; rm -f "$NFT_FILE.cmp"; }
     if [ "$(ss_enabled_count)" -gt 0 ]; then
         ensure_tproxy_sysctl
         tproxy_routing_on
@@ -2903,6 +2911,19 @@ doctor() {
             info "某一侧的地址族解析不出来时，该族目标会连不上；可用 [3] → [8] 修正"
         fi
     fi
+    # 已授权但未绑定出口的容器（入口机直出）
+    if [ -f "$BIND_CONF" ]; then
+        local _unb="" _un _ui _ue _um
+        while IFS='|' read -r _un _ui _ue _um; do
+            case "$_un" in ''|'#'*) continue ;; esac
+            [ -n "$_um" ] && continue
+            _unb="$_unb $_un"
+        done < "$BIND_CONF"
+        if [ -n "$_unb" ]; then
+            printf '  %s[说明]%s %-26s %s\n' "$BLUE" "$NC" "未绑定出口的容器" "$_unb"
+            info "这些容器为入口机直出（IPv4/IPv6 都不走出口）；如需代理：菜单 [7] 绑定容器到出口"
+        fi
+    fi
     # 外联端口限制
     if [ -n "${BLOCK_EGRESS_PORTS:-}" ]; then
         local _bp_lan
@@ -4285,7 +4306,9 @@ case "${1:-menu}" in
     refresh)
         main; bindings_refresh; apply_nft_only ;;
     sync)
-        main; client_sync quiet ;;
+        main; client_sync quiet
+        bindings_refresh >/dev/null 2>&1 || true
+        apply_nft_only >/dev/null 2>&1 || true ;;
     doctor)
         main; doctor ;;
     harden)
