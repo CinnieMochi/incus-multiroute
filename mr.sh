@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Incus MultiRoute 宿主机出口管理脚本 v3.4.20
+# Incus MultiRoute 宿主机出口管理脚本 v3.4.21
 # 作用：在 incus 宿主机上管理 LXC 用户的出站出口（ss / ss2022 / wg）
 # 风格：与本机其它运维脚本（lxc.sh 等）保持一致
 #
@@ -50,7 +50,7 @@ UNIT_DIR="/etc/systemd/system"
 API_PY="/usr/local/bin/mr-api.py"
 SELF_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
-SCRIPT_VERSION="3.4.20"
+SCRIPT_VERSION="3.4.21"
 REPO_OWNER="CinnieMochi"
 REPO_NAME="incus-multiroute"
 REPO_BRANCH="main"
@@ -246,7 +246,8 @@ exit_ss_port() {
 }
 
 exits_list_plain() {
-    grep -v '^#' "$EXITS_CONF" 2>/dev/null | cut -d'|' -f1,2,3,4
+    # 与 exits_print_numbered 保持同序：跳过注释行与空行
+    grep -v '^#' "$EXITS_CONF" 2>/dev/null | grep -v '^[[:space:]]*$' | cut -d'|' -f1,2,3,4
 }
 
 # ---------------------------------------------------------------- 容器绑定
@@ -471,14 +472,17 @@ bindings_refresh() {
 gen_nft() {
     local elems="" l ts
     ts="$(date +%Y-%m-%d\ %H:%M:%S)"
-    elems="$(grep -v '^#' "$BIND_CONF" 2>/dev/null | awk -F'|' 'NF>=4 && $2!="" && $4!="" {printf "%s%s : %s", (n++ ? ",\n        " : "\n        "), $2, $4}')"
+    # 只给"出口启用中"的绑定打标记：出口停用/删除后残留的 mark 会让流量被标记却没有 tproxy 规则
+    local _enabled_marks
+    _enabled_marks="$(grep -v '^#' "$EXITS_CONF" 2>/dev/null | awk -F'|' '$12!="0" && $7!="" {print $7}')"
+    elems="$(grep -v '^#' "$BIND_CONF" 2>/dev/null | awk -F'|' -v em="$_enabled_marks" 'BEGIN{split(em,a,"\n"); for(i in a) ok[a[i]]=1} NF>=4 && $2!="" && $4!="" && ($4 in ok) {printf "%s%s : %s", (n++ ? ",\n        " : "\n        "), $2, $4}')"
     # IPv6：只有网桥配了 IPv6 才启用整套 v6 规则
     BRIDGE6="$(bridge_ipv6 2>/dev/null)"
     local has6=0 elems6="" bypass6="::1/128, fe80::/10, fc00::/7, ff00::/8" v6plan="" cgw6="" hx4="" hx6=""
     V6_SCOPE="strict"; V6_BROAD=0; V6_MAPN=0
     if [ -n "$BRIDGE6" ]; then
         has6=1
-        if v6plan="$(v6_plan_json 2>/dev/null)" && [ -n "$v6plan" ]; then
+        if has_cmd jq && v6plan="$(v6_plan_json 2>/dev/null)" && [ -n "$v6plan" ]; then
             # 规划器：按容器实际前缀生成映射，并判定严格/宽匹配
             [ "$(printf '%s' "$v6plan" | jq -r '.mode // "strict"')" = "wide" ] && V6_SCOPE="wide"
             [ "$(printf '%s' "$v6plan" | jq -r '.broad // false')" = "true" ] && V6_BROAD=1
@@ -611,19 +615,29 @@ v6_plan_json() {
     # 依据：已绑定容器的 v6 前缀（宿主 veth 路由 + incus 配置 + 运行时地址）
     has_cmd python3 || return 1
     [ -n "${BRIDGE6:-}" ] || BRIDGE6="$(bridge_ipv6 2>/dev/null)"
-    python3 - "$BIND_CONF" "${BRIDGE6:-}" "${V6_MATCH_ANY:-auto}" "$(bridge_v4_net 2>/dev/null)" <<'PYCODE'
+    python3 - "$BIND_CONF" "${BRIDGE6:-}" "${V6_MATCH_ANY:-auto}" "$(bridge_v4_net 2>/dev/null)" "$EXITS_CONF" <<'PYCODE'
 import json, subprocess, sys, ipaddress
 
 bind_conf = sys.argv[1]
 bridge6 = sys.argv[2]
 force = (sys.argv[3] if len(sys.argv) > 3 else 'auto').strip()
 bridge4 = (sys.argv[4] if len(sys.argv) > 4 else '').strip()
+exits_conf = (sys.argv[5] if len(sys.argv) > 5 else '')
 bridge4_net = None
 if bridge4:
     try:
         bridge4_net = ipaddress.ip_network(bridge4, strict=False)
     except Exception:
         bridge4_net = None
+
+def _dedupe(nets):
+    # 去掉被更大前缀包含的条目，nft 的 interval 集合不允许重叠
+    out = []
+    for n in sorted(set(nets), key=lambda x: (x.prefixlen, int(x.network_address))):
+        if any(n.subnet_of(o) for o in out):
+            continue
+        out.append(n)
+    return out
 
 def run(cmd):
     try:
@@ -638,6 +652,19 @@ if bridge6:
     except Exception:
         bridge_net = None
 
+enabled_marks = set()
+try:
+    with open(exits_conf, encoding='utf-8', errors='ignore') as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            p2 = line.split('|')
+            if len(p2) >= 12 and p2[6] and p2[11] != '0':
+                enabled_marks.add(p2[6])
+except OSError:
+    enabled_marks = set()
+
 bound = []
 try:
     with open(bind_conf, encoding='utf-8', errors='ignore') as f:
@@ -646,7 +673,7 @@ try:
             if not line or line.startswith('#'):
                 continue
             parts = line.split('|')
-            if len(parts) >= 4 and parts[0] and parts[3]:
+            if len(parts) >= 4 and parts[0] and parts[3] and parts[3] in enabled_marks:
                 bound.append((parts[0], parts[3]))
 except OSError:
     bound = []
@@ -723,14 +750,23 @@ else:
 _by_mark = {}
 for _n, mark, net in per:
     _by_mark.setdefault(mark, []).append(net)
-ip6map = []
+_pairs = []
 for _mark, _nets in _by_mark.items():
     try:
-        _merged = list(ipaddress.collapse_addresses(_nets))
+        _merged = _dedupe(_nets)
     except Exception:
         _merged = _nets
-    for _net in sorted(_merged, key=lambda x: (x.prefixlen, int(x.network_address))):
-        ip6map.append('%s : %s' % (str(_net), _mark))
+    for _net in _merged:
+        _pairs.append((_net, _mark))
+# 跨 mark 也可能重叠（面板复制出同一地址）：更具体的前缀优先，丢弃被包含的条目
+_pairs.sort(key=lambda x: (-x[0].prefixlen, int(x[0].network_address)))
+ip6map = []
+_kept = []
+for _net, _mark in _pairs:
+    if any(_net.subnet_of(k) or k.subnet_of(_net) for k in _kept):
+        continue
+    _kept.append(_net)
+    ip6map.append('%s : %s' % (str(_net), _mark))
 missing = []
 for name, _mk in bound:
     if any(nm == name for nm, _m2, _net in per):
@@ -775,7 +811,7 @@ for b in bypass:
     except Exception:
         pass
 try:
-    _bnets = list(ipaddress.collapse_addresses(_bnets))
+    _bnets = _dedupe(_bnets)
 except Exception:
     pass
 bypass_out = [str(n) for n in sorted(_bnets, key=lambda x: (x.prefixlen, int(x.network_address)))]
@@ -809,7 +845,7 @@ for tok in run(['ip', '-6', '-o', 'addr', 'show', 'scope', 'global']).split():
         except Exception:
             pass
 try:
-    src6_out = [str(n) for n in ipaddress.collapse_addresses(src6)]
+    src6_out = [str(n) for n in _dedupe(src6)]
 except Exception:
     src6_out = [str(n) for n in src6]
 print(json.dumps({'mode': 'wide' if wide else 'strict',
@@ -860,7 +896,7 @@ logic_members() {  # $1=节点名
 
 logic_del_node() {
     [ -f "$LOGIC_CONF" ] || return 0
-    grep -v "^$1|" "$LOGIC_CONF" > "$LOGIC_CONF.tmp" 2>/dev/null || :
+    awk -F'|' -v n="$1" '$1!=n' "$LOGIC_CONF" > "$LOGIC_CONF.tmp" 2>/dev/null || :
     mv -f "$LOGIC_CONF.tmp" "$LOGIC_CONF"
 }
 
@@ -1485,31 +1521,8 @@ apply_nft_only() {
     load_conf
     require_root
     gen_nft
-    # 规则没变化就不重载，避免定时器每次删表重建打断连接
-    local applied="${DATA_DIR:-/var/lib/incus-multiroute}/mr.nft.applied"
-    sed '1d' "$NFT_FILE" > "$NFT_FILE.cmp" 2>/dev/null
-    if [ -f "$applied" ] && cmp -s "$applied" "$NFT_FILE.cmp" && nft list table inet multiroute >/dev/null 2>&1; then
-        rm -f "$NFT_FILE.cmp"
-        return 0
-    fi
-    sed 's/^table inet multiroute {/table inet multiroute_chk {/' "$NFT_FILE" > "$NFT_FILE.chk" 2>/dev/null
-    if ! nft -c -f "$NFT_FILE.chk" 2>/tmp/mr.nft.err; then
-        err "生成的 nft 规则不合法，已保留现有规则不动"
-        sed -n '1,5p' /tmp/mr.nft.err >&2
-        rm -f /tmp/mr.nft.err
-        return 1
-    fi
-    rm -f /tmp/mr.nft.err "$NFT_FILE.chk"
-    # 原子替换：把"删除旧表 + 建新表"放进同一个 nft 事务，
-    # 避免先删后加之间出现"没有任何规则"的空窗（会让在用连接闪断）
-    if nft list table inet multiroute >/dev/null 2>&1; then
-        { echo 'delete table inet multiroute'; cat "$NFT_FILE"; } > "$NFT_FILE.txn"
-    else
-        cp -f "$NFT_FILE" "$NFT_FILE.txn"
-    fi
-    nft -f "$NFT_FILE.txn" || { rm -f "$NFT_FILE.txn"; return 1; }
-    rm -f "$NFT_FILE.txn"
-    [ -f "$NFT_FILE.cmp" ] && { cp -f "$NFT_FILE.cmp" "$applied" 2>/dev/null; rm -f "$NFT_FILE.cmp"; }
+    # 策略路由与 br_netfilter 开关必须先保证在位：
+    # 它们可能被外部清掉，而"规则没变化"的早退不能把修复一起跳过去
     if [ "$(ss_enabled_count)" -gt 0 ]; then
         ensure_tproxy_sysctl
         tproxy_routing_on
@@ -1517,6 +1530,32 @@ apply_nft_only() {
         tproxy_routing_off
         [ -f /etc/sysctl.d/90-incus-multiroute.conf ] && remove_tproxy_sysctl
     fi
+    # 规则没变化就不重载，避免定时器每次删表重建打断连接
+    local applied="${DATA_DIR:-/var/lib/incus-multiroute}/mr.nft.applied"
+    local _tmp="$NFT_FILE.$$"
+    sed '1d' "$NFT_FILE" > "$_tmp.cmp" 2>/dev/null
+    if [ -f "$applied" ] && cmp -s "$applied" "$_tmp.cmp" && nft list table inet multiroute >/dev/null 2>&1; then
+        rm -f "$_tmp.cmp"
+        return 0
+    fi
+    sed 's/^table inet multiroute {/table inet multiroute_chk {/' "$NFT_FILE" > "$_tmp.chk" 2>/dev/null
+    if ! nft -c -f "$_tmp.chk" 2>/tmp/mr.nft.err.$$; then
+        err "生成的 nft 规则不合法，已保留现有规则不动"
+        sed -n '1,5p' /tmp/mr.nft.err.$$ >&2
+        rm -f /tmp/mr.nft.err.$$ "$_tmp.cmp" "$_tmp.chk"
+        return 1
+    fi
+    rm -f /tmp/mr.nft.err.$$ "$_tmp.chk"
+    # 原子替换：把"删除旧表 + 建新表"放进同一个 nft 事务，
+    # 避免先删后加之间出现"没有任何规则"的空窗（会让在用连接闪断）
+    if nft list table inet multiroute >/dev/null 2>&1; then
+        { echo 'delete table inet multiroute'; cat "$NFT_FILE"; } > "$_tmp.txn"
+    else
+        cp -f "$NFT_FILE" "$_tmp.txn"
+    fi
+    nft -f "$_tmp.txn" || { rm -f "$_tmp.txn" "$_tmp.cmp"; return 1; }
+    rm -f "$_tmp.txn"
+    [ -f "$_tmp.cmp" ] && { cp -f "$_tmp.cmp" "$applied" 2>/dev/null; rm -f "$_tmp.cmp"; }
     return 0
 }
 
@@ -2368,8 +2407,9 @@ sec_apply_one() {  # $1=容器  $2=1 开启 / 0 关闭
 
 sec_status_table() {
     local c dev v4 v6 f4 f6 line
-    if ! host_has_ipv4; then f4="(宿主机无 IPv4)"; fi
-    if ! host_has_ipv6; then f6="(宿主机无 IPv6)";
+    # 与 sec_apply_one 同口径：看网桥有没有该族，而不是宿主机出网族
+    if [ -z "$(bridge_ipv4 2>/dev/null)" ]; then f4="(网桥无 IPv4)"; fi
+    if [ -z "$(bridge_ipv6 2>/dev/null)" ]; then f6="(网桥无 IPv6)";
     elif ! v6_filter_available; then f6="(TPROXY 限制·不可用)"; fi
     printf '  %-22s %-16s %-16s
 ' "容器" "IPv4 防伪" "IPv6 防伪"
@@ -2389,18 +2429,18 @@ sec_status_table() {
 
 sec_apply_all() {
     local mode="$1" c ok=0 fail=0 n=0
-    if ! host_has_ipv4 && ! host_has_ipv6; then
-        err "宿主机既没有 IPv4 也没有 IPv6 默认路由，无法加固"
+    if [ -z "$(bridge_ipv4 2>/dev/null)" ] && [ -z "$(bridge_ipv6 2>/dev/null)" ]; then
+        err "网桥既没有 IPv4 也没有 IPv6 地址，无法加固"
         return 1
     fi
     title "安全加固 · $([ "$mode" = "1" ] && echo 开启 || echo 关闭)"
-    info "将处理: $(host_has_ipv4 && printf 'IPv4 ') $(host_has_ipv6 && printf 'IPv6 ')"
+    info "将处理: $([ -n "$(bridge_ipv4 2>/dev/null)" ] && printf 'IPv4 ') $([ -n "$(bridge_ipv6 2>/dev/null)" ] && printf 'IPv6 ')"
     if [ "$mode" = "1" ] && [ -n "$(bridge_ipv6 2>/dev/null)" ] && ! v6_filter_available; then
         warn "IPv6 源地址过滤在本机不可用：Incus 要求 net.bridge.bridge-nf-call-ip6tables=1，"
         info "而 TPROXY 必须把它设为 0 —— 两者互斥，已跳过 ipv6_filtering（IPv4 不受影响）"
     fi
-    if ! host_has_ipv6; then info "宿主机没有 IPv6 默认路由，跳过 ipv6_filtering"; fi
-    if ! host_has_ipv4; then info "宿主机没有 IPv4 默认路由，跳过 ipv4_filtering"; fi
+    if [ -z "$(bridge_ipv6 2>/dev/null)" ]; then info "网桥没有 IPv6，跳过 ipv6_filtering"; fi
+    if [ -z "$(bridge_ipv4 2>/dev/null)" ]; then info "网桥没有 IPv4，跳过 ipv4_filtering"; fi
     subline
     for c in $(incus list --format=csv -c n 2>/dev/null); do
         n=$((n + 1))
@@ -2881,7 +2921,7 @@ doctor() {
     # 出口密码格式（历史上曾因缺 "=" 填充导致 sing-box 启动失败）
     if [ -f "$EXITS_CONF" ]; then
         local _pn _pp _pm _pr _badpw=""
-        while IFS='|' read -r _pn _pp _pm _pr; do
+        while IFS='|' read -r _pn _pp _ph _pt _pm _pr _rest; do
             case "$_pn" in ''|'#'*) continue ;; esac
             [ "$_pp" = "ss2022" ] || continue
             [ -n "$_pr" ] || continue
@@ -3153,7 +3193,7 @@ exit_edit() {
                 # 绑定表里的出口名一起改
                 [ -f "$BIND_CONF" ] && { awk -F'|' -v OFS='|' -v o="$name" -v n="$val" '$3==o{$3=n} {print}' "$BIND_CONF" > "$BIND_CONF.tmp" && mv -f "$BIND_CONF.tmp" "$BIND_CONF"; }
                 # 逻辑节点/拓展节点的成员记录也要跟着改名，否则配置会生成不出来
-                if [ -f "$LOGIC_CONF" ] && grep -q "^$name|" "$LOGIC_CONF" 2>/dev/null; then
+                if [ -f "$LOGIC_CONF" ] && awk -F'|' -v n="$name" '$1==n{found=1} END{exit !found}' "$LOGIC_CONF" 2>/dev/null; then
                     awk -F'|' -v OFS='|' -v o="$name" -v n="$val" '$1==o{$1=n} {print}' "$LOGIC_CONF" > "$LOGIC_CONF.tmp" \
                         && mv -f "$LOGIC_CONF.tmp" "$LOGIC_CONF"
                 fi
@@ -3331,7 +3371,7 @@ exit_edit_members() {  # $1=节点名
         local ml
         ml="$(awk -F'|' -v n="$node" -v i="$midx" '$1==n && $2==i' "$LOGIC_CONF" 2>/dev/null | head -1)"
         [ -n "$ml" ] || { err "没有这个成员"; pause_back; continue; }
-        IFS='|' read -r _ proto host port method pass fam tp <<< "$ml"
+        IFS='|' read -r _ _midx proto host port method pass fam tp <<< "$ml"
         if [ "$proto" = "direct" ]; then
             info "本机直出成员，没有可改的字段（地址/端口/密码都不用填）"
             pause_back; continue
@@ -3631,8 +3671,8 @@ exit_add() {
             printf '端口（输入 0 返回上一步）: '
             read -r port || return 0
             case "$port" in 0|"") info "已返回上一步"; step="method"; continue ;; esac
-            [ -n "$port" ] || port=$([ "$proto" = "wg" ] && echo 51820 || echo 2525)
             case "$port" in *[!0-9]*) err "端口必须是数字"; continue ;; esac
+            if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then err "端口范围 1-65535"; continue; fi
             if [ "$proto" = "wg" ]; then step="wgkey"; else step="password"; fi
             ;;
         password)
@@ -3656,6 +3696,10 @@ exit_add() {
         wgport)
             printf '端口 [51820]（输入 0 返回上一步）: '; read -r port || return 0
             case "$port" in 0|"") info "已返回服务器地址"; step="host"; continue ;; esac
+            if [ -n "$port" ]; then
+                case "$port" in *[!0-9]*) err "端口必须是数字"; continue ;; esac
+                { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; } || { err "端口范围 1-65535"; continue; }
+            fi
             [ -n "$port" ] || port=51820
             step="wgkey"
             ;;
@@ -3689,7 +3733,7 @@ exit_add() {
             lp=""
             case "$proto" in
                 ss|ss2022)
-                    ssn="$(grep -v '^#' "$EXITS_CONF" 2>/dev/null | awk -F'|' '$2=="ss"||$2=="ss2022"{n++} END{print n+0}')"
+                    ssn="$(grep -v '^#' "$EXITS_CONF" 2>/dev/null | awk -F'|' '$2=="ss"||$2=="ss2022"||$2=="logic"{n++} END{print n+0}')"
                     cand=$((TPROXY_BASE + ssn + 1))
                     owner="$(port_owner "$cand" 2>/dev/null)"
                     case "$owner" in
@@ -3800,8 +3844,9 @@ exit_del() {
             [ "$a" = "yes" ] || { info "已取消"; rm -f "$f"; return 0; }
             printf '%s\n' '# 名称|协议|地址|端口|加密|密码|mark|wg公钥|wg接口|隧道本端|期望出口IP|启用|指定本地端口|第二地址(双隧道)' > "$EXITS_CONF"
             printf '%s\n' '# 容器|IPv4|出口|mark' > "$BIND_CONF"
+            [ -f "$LOGIC_CONF" ] && printf '%s\n' '# 节点|序号|协议|地址|端口|加密|密码|出网家族|接入家族' > "$LOGIC_CONF"
             apply_all >/dev/null 2>&1
-            ok "已删除全部出口，相关绑定已清空"
+            ok "已删除全部出口，相关绑定与逻辑成员已清空"
             pause_back
             rm -f "$f"
             return 0
@@ -3815,7 +3860,7 @@ exit_del() {
     printf ' 确认删除出口「%s%s%s」? [y/N]: ' "$YELLOW" "$name" "$NC"
     read -r a || return 0
     case "$a" in [yY]) ;; *) info "已取消，未做任何改动"; pause_back; return 0 ;; esac
-    grep -v "^$name|" "$EXITS_CONF" > "$EXITS_CONF.tmp"
+    awk -F'|' -v n="$name" '$1!=n' "$EXITS_CONF" > "$EXITS_CONF.tmp"
     mv -f "$EXITS_CONF.tmp" "$EXITS_CONF"
     awk -F'|' -v n="$name" '$3!=n' "$BIND_CONF" > "$BIND_CONF.tmp" 2>/dev/null || :
     mv -f "$BIND_CONF.tmp" "$BIND_CONF"
@@ -4130,7 +4175,13 @@ client_menu() {
             8) sync_timer_off; pause_back ;;
             9) client_update_base ;;
             10) auto_grant_toggle; pause_back ;;
-            11) clients_prune; bindings_refresh; apply_nft_only >/dev/null 2>&1; ok "清理完成"; pause_back ;;
+            11)
+                if clients_prune; then
+                    bindings_refresh; apply_nft_only >/dev/null 2>&1; ok "清理完成"
+                else
+                    err "清理失败（见上方提示），未做任何改动"
+                fi
+                pause_back ;;
             0) return 0 ;;
             *) echo "无效选择"; sleep 1 ;;
         esac
@@ -4263,8 +4314,10 @@ install_self() {
     fi
     api_install_unit
     systemctl enable --now mr-api >/dev/null 2>&1 || true
-    if [ -f "$d/out" ]; then
-        cp -f "$d/out" "$CLIENT_BASE"
+    local _src="$d/client/out"
+    [ -f "$_src" ] || _src="$d/out"
+    if [ -f "$_src" ]; then
+        cp -f "$_src" "$CLIENT_BASE"
         chmod 755 "$CLIENT_BASE"
         client_inject_api_url
         client_hash_base > "$CLIENT_HASH"

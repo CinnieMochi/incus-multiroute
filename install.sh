@@ -44,6 +44,11 @@ if [ -f "$SELF_DIR/mr.sh" ] && [ -f "$SELF_DIR/mr-api.py" ]; then
     cp -f "$SELF_DIR/mr.sh"     "$TMP/mr.sh"
     cp -f "$SELF_DIR/mr-api.py" "$TMP/mr-api.py"
     [ -f "$SELF_DIR/version.txt" ] && cp -f "$SELF_DIR/version.txt" "$TMP/version.txt"
+    # 离线模式必须一并带上用户端脚本，否则下面仍会去网络拉 client/out
+    if [ -f "$SELF_DIR/client/out" ]; then
+        mkdir -p "$TMP/client"
+        cp -f "$SELF_DIR/client/out" "$TMP/client/out"
+    fi
     info "检测到本地源码，使用离线安装模式"
 fi
 if [ ! -f "$TMP/mr.sh" ]; then
@@ -114,7 +119,13 @@ else
 fi
 
 info "准备用户端 out 基准脚本 ..."
-if curl -fsSL --max-time 60 -o "$DATA_DIR/client/out.tmp" "$RAW/client/out" 2>/dev/null; then
+CLIENT_OK=0
+if [ -f "$TMP/client/out" ]; then
+    cp -f "$TMP/client/out" "$DATA_DIR/client/out.tmp" && CLIENT_OK=1
+elif curl -fsSL --max-time 60 -o "$DATA_DIR/client/out.tmp" "$RAW/client/out" 2>/dev/null; then
+    CLIENT_OK=1
+fi
+if [ "$CLIENT_OK" = "1" ]; then
     mv -f "$DATA_DIR/client/out.tmp" "$DATA_DIR/client/out"
     chmod 755 "$DATA_DIR/client/out"
     GW="$(incus network list --format=csv 2>/dev/null | awk -F, '$2=="bridge"{print $1; exit}')"

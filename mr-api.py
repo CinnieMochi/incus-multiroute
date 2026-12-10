@@ -215,10 +215,14 @@ def write_binding(name, ip, exit_name, mark):
     tmp = BIND_CONF + ".api.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, BIND_CONF)
 
 
-def clear_binding(name):
+def clear_binding(name, fallback_ip=""):
     """保留行、只清空出口与 mark：否则该容器会因“未识别来源”而再也切不回来"""
     lines = []
     ip = ""
@@ -235,10 +239,16 @@ def clear_binding(name):
             else:
                 lines.append(line)
     if not ip:
+        ip = fallback_ip
+    if not ip:
         return
     tmp = BIND_CONF + ".api.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, BIND_CONF)
 
 
@@ -256,6 +266,10 @@ def drop_binding(name):
     tmp = BIND_CONF + ".api.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, BIND_CONF)
 
 
@@ -356,13 +370,17 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/health":
             return self.reply("ok", 200, "text/plain; charset=utf-8")
-        if path == "/host-ping.txt":
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            ip = (q.get("ip") or [""])[0]
-            return self.reply(host_ping(ip), 200, "text/plain; charset=utf-8")
-        if path == "/split.txt":
-            return self.reply("", 200, "text/plain; charset=utf-8")
-        if path == "/split-targets.txt":
+        if path in ("/host-ping.txt", "/split.txt", "/split-targets.txt"):
+            # 这三个也走鉴权：否则任意容器用户都能把宿主当 ICMP 探测器，且无并发上限
+            name = self.auth()
+            if not name:
+                return
+            if path == "/host-ping.txt":
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                ip = (q.get("ip") or [""])[0]
+                if not ip or not __import__("re").match(r"^[0-9a-fA-F:.]+$", ip):
+                    return self.reply("bad ip", 400, "text/plain; charset=utf-8")
+                return self.reply(host_ping(ip), 200, "text/plain; charset=utf-8")
             return self.reply("", 200, "text/plain; charset=utf-8")
         if path == "/exits":
             name = self.auth()
@@ -378,7 +396,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length < 0 or length > 8192:
+            return self.reply("bad request", 400, "text/plain; charset=utf-8")
         body = self.rfile.read(length).decode("utf-8", "ignore")
         form = urllib.parse.parse_qs(body)
 
@@ -391,13 +414,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.jreply({"ok": False, "error": "缺少 exit 参数"}, 400)
 
             bindings = load_bindings()
-            ip = bindings.get(name, {}).get("ip", self.client_ip())
+            # 优先用 incus 实时地址：容器换 IP 后旧值会把别人流量代理走
+            ip = (incus_ip_map().get(name) or bindings.get(name, {}).get("ip")
+                  or self.client_ip())
 
             if target in ("-", "入口机"):
                 if not self.rate_ok(name):
                     return
                 with LOCK:
-                    clear_binding(name)
+                    clear_binding(name, ip)
                     good, err = apply_rules()
                 if not good:
                     return self.jreply({"ok": False, "error": "下发失败: %s" % err}, 500)
