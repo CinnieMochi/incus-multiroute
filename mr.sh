@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Incus MultiRoute 宿主机出口管理脚本 v3.4.22
+# Incus MultiRoute 宿主机出口管理脚本 v3.4.23
 # 作用：在 incus 宿主机上管理 LXC 用户的出站出口（ss / ss2022 / wg）
 # 风格：与本机其它运维脚本（lxc.sh 等）保持一致
 #
@@ -50,7 +50,7 @@ UNIT_DIR="/etc/systemd/system"
 API_PY="/usr/local/bin/mr-api.py"
 SELF_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
-SCRIPT_VERSION="3.4.22"
+SCRIPT_VERSION="3.4.23"
 REPO_OWNER="CinnieMochi"
 REPO_NAME="incus-multiroute"
 REPO_BRANCH="main"
@@ -1541,18 +1541,22 @@ EOF
     fi
 }
 
-mr_lock() {  # 串行化所有"改配置/下发规则"的动作，避免定时器与菜单/API 并发写坏文件
-    command -v flock >/dev/null 2>&1 || return 0
-    mkdir -p "${DATA_DIR:-/var/lib/incus-multiroute}" 2>/dev/null || true
-    exec 9>"${DATA_DIR:-/var/lib/incus-multiroute}/.mr.lock" 2>/dev/null || return 0
-    flock -w 30 9 2>/dev/null || return 1
-    return 0
-}
-
 apply_nft_only() {
     # 只重建 nft 表：绑定关系变化时用这个，不重启 sing-box，
     # 避免"一个人切换出口，所有人的连接都被打断"
-    mr_lock || { err "另一个进程正在下发规则，请稍后重试"; return 1; }
+    local p="${DATA_DIR:-/var/lib/incus-multiroute}/.mr.lock"
+    mkdir -p "${DATA_DIR:-/var/lib/incus-multiroute}" 2>/dev/null || true
+    [ -e "$p" ] || : > "$p" 2>/dev/null || true
+    if command -v flock >/dev/null 2>&1; then
+        # 锁在子 shell 内持有：函数返回即释放，不会像 exec 9> 那样被长时间挂住
+        ( flock -w 30 9 2>/dev/null || { echo "[错误] 另一个进程正在下发规则，请稍后重试" >&2; exit 1; }
+          _apply_nft_only_locked ) 9>"$p"
+        return $?
+    fi
+    _apply_nft_only_locked
+}
+
+_apply_nft_only_locked() {
     load_conf
     require_root
     gen_nft || { err "生成 nft 规则失败（写文件出错？）"; return 1; }
