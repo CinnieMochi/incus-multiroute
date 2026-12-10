@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Incus MultiRoute 宿主机出口管理脚本 v3.4.23
+# Incus MultiRoute 宿主机出口管理脚本 v3.4.24
 # 作用：在 incus 宿主机上管理 LXC 用户的出站出口（ss / ss2022 / wg）
 # 风格：与本机其它运维脚本（lxc.sh 等）保持一致
 #
@@ -50,7 +50,7 @@ UNIT_DIR="/etc/systemd/system"
 API_PY="/usr/local/bin/mr-api.py"
 SELF_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
-SCRIPT_VERSION="3.4.23"
+SCRIPT_VERSION="3.4.24"
 REPO_OWNER="CinnieMochi"
 REPO_NAME="incus-multiroute"
 REPO_BRANCH="main"
@@ -495,9 +495,22 @@ gen_nft() {
     local elems="" l ts
     ts="$(date +%Y-%m-%d\ %H:%M:%S)"
     # 只给"出口启用中"的绑定打标记：出口停用/删除后残留的 mark 会让流量被标记却没有 tproxy 规则
-    local _enabled_marks
+    local _enabled_marks _v4direct _v6direct
     _enabled_marks="$(grep -v '^#' "$EXITS_CONF" 2>/dev/null | awk -F'|' '$12!="0" && $7!="" {print $7}')"
-    elems="$(grep -v '^#' "$BIND_CONF" 2>/dev/null | awk -F'|' -v em="$_enabled_marks" 'BEGIN{split(em,a,"\n"); for(i in a) ok[a[i]]=1} NF>=4 && $2!="" && $4!="" && ($4 in ok) {printf "%s%s : %s", (n++ ? ",\n        " : "\n        "), $2, $4}')"
+    # 混合(逻辑)出口里"本机直出"的家族必须不被代理，否则流量会进 sing-box 的 direct 出站，
+    # 源地址就变成宿主机而不是容器自己
+    _v4direct="$(awk -F'|' '
+        FILENAME==ARGV[1] { if ($2=="logic" && $7!="") m[$1]=$7; next }
+        { if ($3=="direct" && $8=="v4" && ($1 in m)) print m[$1] }
+    ' "$EXITS_CONF" "$LOGIC_CONF" 2>/dev/null | sort -u | tr '\n' ' ')"
+    _v6direct="$(awk -F'|' '
+        FILENAME==ARGV[1] { if ($2=="logic" && $7!="") m[$1]=$7; next }
+        { if ($3=="direct" && $8=="v6" && ($1 in m)) print m[$1] }
+    ' "$EXITS_CONF" "$LOGIC_CONF" 2>/dev/null | sort -u | tr '\n' ' ')"
+    elems="$(grep -v '^#' "$BIND_CONF" 2>/dev/null | awk -F'|' -v em="$_enabled_marks" -v v4d="$_v4direct" '
+        BEGIN{split(em,a,"\n"); for(i in a) ok[a[i]]=1; split(v4d,b," "); for(i in b) skip[b[i]]=1}
+        NF>=4 && $2!="" && $4!="" && ($4 in ok) && !($4 in skip) {
+            printf "%s%s : %s", (n++ ? ",\n        " : "\n        "), $2, $4 }')"
     # IPv6：只有网桥配了 IPv6 才启用整套 v6 规则
     BRIDGE6="$(bridge_ipv6 2>/dev/null)"
     local has6=0 elems6="" bypass6="::1/128, fe80::/10, fc00::/7, ff00::/8" v6plan="" cgw6="" hx4="" hx6=""
@@ -639,7 +652,7 @@ v6_plan_json() {
     # 依据：已绑定容器的 v6 前缀（宿主 veth 路由 + incus 配置 + 运行时地址）
     has_cmd python3 || return 1
     [ -n "${BRIDGE6:-}" ] || BRIDGE6="$(bridge_ipv6 2>/dev/null)"
-    python3 - "$BIND_CONF" "${BRIDGE6:-}" "${V6_MATCH_ANY:-auto}" "$(bridge_v4_net 2>/dev/null)" "$EXITS_CONF" <<'PYCODE'
+    python3 - "$BIND_CONF" "${BRIDGE6:-}" "${V6_MATCH_ANY:-auto}" "$(bridge_v4_net 2>/dev/null)" "$EXITS_CONF" "$_v6direct" <<'PYCODE'
 import json, subprocess, sys, ipaddress
 
 bind_conf = sys.argv[1]
@@ -647,6 +660,7 @@ bridge6 = sys.argv[2]
 force = (sys.argv[3] if len(sys.argv) > 3 else 'auto').strip()
 bridge4 = (sys.argv[4] if len(sys.argv) > 4 else '').strip()
 exits_conf = (sys.argv[5] if len(sys.argv) > 5 else '')
+v6_skip = set((sys.argv[6] if len(sys.argv) > 6 else '').split())
 bridge4_net = None
 if bridge4:
     try:
@@ -756,6 +770,8 @@ def prefixes_of(name):
 
 per = []
 for name, mark in bound:
+    if mark in v6_skip:
+        continue
     for n in sorted(prefixes_of(name), key=lambda x: (x.prefixlen, int(x.network_address))):
         per.append((name, mark, n))
 

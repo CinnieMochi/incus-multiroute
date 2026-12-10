@@ -95,8 +95,8 @@ def is_extend_exit(name):
 
 
 def ordered_exit_names(exits):
-    names = list(exits.keys())
-    return sorted(names, key=lambda n: (0 if is_extend_exit(n) else 1, names.index(n)))
+    # 保持 exits.conf 里的顺序：用户端看到的顺序与管理员配置一致
+    return list(exits.keys())
 
 
 def load_bindings():
